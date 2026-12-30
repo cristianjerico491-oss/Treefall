@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 0.5, User)
+MYMOD(com.user.treefall, TreeFall, 0.8, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -20,15 +20,15 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 
-struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji; };
-static Config cfg = { 6, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8 };
+struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji, jarak; };
+static Config cfg = { 6, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8, 1.0f };
 static void LoadConfig()
 {
     struct { const char* key; float* v; } keys[] = {
         { "peluru_sampai_tumbang", &cfg.peluru }, { "kecepatan_tabrak", &cfg.kecepatan },
         { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan },
         { "tinggi_batang", &cfg.tinggi }, { "radius_batang", &cfg.radius }, { "hilang_setelah_detik", &cfg.hilang },
-        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji } };
+        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji }, { "jarak_gergaji", &cfg.jarak } };
     FILE* f = fopen(DIR "TreeFall.ini", "r");
     if (!f)
     {
@@ -169,26 +169,68 @@ static void Damage(void* ent, V3 point, V3 away, float amount)
     if (t->hp >= cfg.peluru) Fall(t, away.x, away.y);
 }
 
-// Kurangi laju mobil. Offset kecepatan dicek dulu: harus cocok dengan laju terukur
-static void Brake(void* car, float vx, float vy)
-{
-    float* move = (float*)((uintptr_t)car + 0x48); // m_vecMoveSpeed, satuan meter per 1/50 detik
-    float mx = move[0] * 50, my = move[1] * 50;
-    float err = sqrtf((mx - vx) * (mx - vx) + (my - vy) * (my - vy));
-    if (!(err < 0.35f * sqrtf(vx * vx + vy * vy)))
-    {
-        Log("rem batal: laju terbaca %.1f,%.1f terukur %.1f,%.1f", mx, my, vx, vy);
-        return;
-    }
-    float keep = 1.0f - (cfg.rem > 90 ? 90 : cfg.rem) / 100.0f;
-    move[0] *= keep;
-    move[1] *= keep;
-    Log("mobil direm");
-}
-
 static double lastTime;
 static V3 lastCar;
 static void* lastVehicle;
+
+// Sepeda dan motor tidak boleh menumbangkan pohon
+static bool IsBike(int model)
+{
+    static const int bikes[] = { 448, 461, 462, 463, 468, 471, 481, 509, 510, 521, 522, 523, 581, 586 };
+    for (int m : bikes) if (m == model) return true;
+    return false;
+}
+
+// Satu sabetan/pukulan: batang rebah terhentak, batang berdiri terkikis
+static void Melee(Matrix* pm)
+{
+    V3 a = pm->pos, f = pm->up;
+    V3 tip = { a.x + f.x * 1.1f, a.y + f.y * 1.1f, a.z - 0.4f };
+    for (Tree& t : trees)
+    {
+        if (!t.ent || !t.falling) continue;
+        float x = t.to.x - t.from.x, y = t.to.y - t.from.y, z = t.to.z - t.from.z;
+        float k = ((tip.x - t.from.x) * x + (tip.y - t.from.y) * y + (tip.z - t.from.z) * z) / (x * x + y * y + z * z + 0.01f);
+        k = k < 0 ? 0 : k > 1 ? 1 : k;
+        V3 c = { t.from.x + x * k, t.from.y + y * k, t.from.z + z * k };
+        float dx = tip.x - c.x, dy = tip.y - c.y, dz = tip.z - c.z;
+        float reach = cfg.radius + 0.9f;
+        if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+        Chips(c, { -f.x, -f.y, 0.5f }, (int)cfg.serpihan);
+        PhysKick(t.slot, c, { f.x * 350, f.y * 350, 150 });
+        Log("serang batang rebah");
+        return;
+    }
+    static const float side[] = { 0, -0.5f, 0.5f }; // lurus, agak kiri, agak kanan
+    for (float s : side)
+        for (float h = 0.0f; h >= -0.5f; h -= 0.5f)
+        {
+            V3 from = { a.x, a.y, a.z + h };
+            V3 to = { from.x + (f.x - f.y * s) * 2.0f, from.y + (f.y + f.x * s) * 2.0f, from.z };
+            V3 hit; void* e = nullptr;
+            if (Ray(from, to, &hit, &e) && IsTree(e)) { Damage(e, hit, f, 1); return; }
+        }
+}
+
+// Selama menyerang, CJ ditahan supaya gergaji berhenti di permukaan batang
+static bool HoldBack(Matrix* pm)
+{
+    bool moved = PushOut(pm->pos, cfg.jarak);
+    V3 f = pm->up;
+    for (float h = 0.0f; h >= -0.5f; h -= 0.5f)
+    {
+        V3 from = { pm->pos.x, pm->pos.y, pm->pos.z + h };
+        V3 to = { from.x + f.x * cfg.jarak, from.y + f.y * cfg.jarak, from.z };
+        V3 hit; void* e = nullptr;
+        if (!Ray(from, to, &hit, &e) || !IsTree(e)) continue;
+        float d = sqrtf((hit.x - from.x) * (hit.x - from.x) + (hit.y - from.y) * (hit.y - from.y));
+        if (d >= cfg.jarak) continue;
+        pm->pos.x -= f.x * (cfg.jarak - d);
+        pm->pos.y -= f.y * (cfg.jarak - d);
+        return true;
+    }
+    return moved;
+}
 
 static void Update()
 {
@@ -234,12 +276,13 @@ static void Update()
     static float sawTimer;
     sawTimer += dt;
     void* pad = GetPad ? GetPad(0) : nullptr;
-    if (pad && PadAttack && PadAttack(pad, ped, false) && cfg.gergaji > 0 && sawTimer >= 1.0f / cfg.gergaji)
+    bool attacking = pad && PadAttack && PadAttack(pad, ped, false);
+    if (attacking && !FindPlayerVehicle(-1, false) && HoldBack(pm))
+        UpdateFrame(FrameOf(ped));
+    if (attacking && cfg.gergaji > 0 && sawTimer >= 1.0f / cfg.gergaji)
     {
         sawTimer = 0;
-        V3 a = pm->pos, b = { a.x + pm->up.x * 1.8f, a.y + pm->up.y * 1.8f, a.z }, hit;
-        void* e = nullptr;
-        if (Ray(a, b, &hit, &e) && IsTree(e)) Damage(e, hit, pm->up, 1);
+        Melee(pm);
     }
     if (!FindPlayerVehicle(-1, false) && PushOut(pm->pos, 0.35f))
         UpdateFrame(FrameOf(ped));
@@ -257,29 +300,37 @@ static void Update()
         if (speed < 5.0f) { move[0] *= 0.8f; move[1] *= 0.8f; }
         p = cm->pos;
     }
-    if (car == lastVehicle)
+    static float recent, dirX, dirY; // laju dan arah sesaat sebelum benturan
+    if (car != lastVehicle) recent = 0;
+    else
     {
         float vx = (p.x - lastCar.x) / dt, vy = (p.y - lastCar.y) / dt, v = sqrtf(vx * vx + vy * vy);
-        if (v >= cfg.kecepatan && v < 90)
+        if (v > 90) v = 0, recent = 0; // teleport
+        // benturan = tadinya kencang, lalu mendadak melambat
+        bool impact = recent >= cfg.kecepatan && v < recent * 0.75f;
+        if (v >= recent) { recent = v; if (v > 1) dirX = vx / v, dirY = vy / v; }
+
+        if (recent >= cfg.kecepatan && !IsBike(ModelOf(car)))
         {
-            float nx = vx / v, ny = vy / v, ahead = 3.0f + v * 0.15f;
-            for (int i = -1; i <= 1; ++i) // tiga sinar: kiri, tengah, kanan
+            // tanpa benturan terbaca, tumbangkan hanya kalau bemper sudah menempel
+            float ahead = impact ? 3.6f : 2.3f;
+            for (int i = -1; i <= 1; ++i)
             {
-                V3 a = { p.x - ny * i * 0.9f, p.y + nx * i * 0.9f, p.z };
-                V3 b = { a.x + nx * ahead, a.y + ny * ahead, a.z };
-                alignas(8) unsigned char col[128] = {};
-                void* hit = nullptr;
-                if (LineOfSight(a, b, col, &hit, true, false, false, true, true, false, false, false) && IsTree(hit))
-                {
-                    Tree* t = Get(hit);
-                    if (!t->falling && t->rest >= 0)
-                    {
-                        Fall(t, nx, ny, 1.0f + v * 0.08f);
-                        Brake(car, vx, vy);
-                    }
-                }
+                V3 from = { p.x - dirY * i * 0.9f, p.y + dirX * i * 0.9f, p.z };
+                V3 to = { from.x + dirX * ahead, from.y + dirY * ahead, from.z };
+                V3 hit; void* e = nullptr;
+                if (!Ray(from, to, &hit, &e) || !IsTree(e)) continue;
+                Tree* t = Get(e);
+                if (t->falling || t->rest < 0) continue;
+                Chips(hit, { -dirX, -dirY, 0.6f }, (int)cfg.serpihan * 4);
+                Log("tabrakan laju=%.1f benturan=%d", recent, impact);
+                Fall(t, dirX, dirY, 0.6f + recent * 0.05f);
+                recent = 0;
+                break;
             }
         }
+        recent -= 25.0f * dt; // lupakan perlahan
+        if (recent < v) recent = v;
     }
     lastVehicle = car;
     lastCar = p;
@@ -326,7 +377,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.5: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.8: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
