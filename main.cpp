@@ -6,8 +6,9 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 0.3, User)
+MYMOD(com.user.treefall, TreeFall, 0.4, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -19,14 +20,15 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 
-struct Config { float peluru, kecepatan, idMin, idMax, serpihan, sudut, hilang, rem; };
-static Config cfg = { 6, 12, 615, 792, 12, 55, 0.3f, 50 };
+struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji; };
+static Config cfg = { 6, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8 };
 static void LoadConfig()
 {
     struct { const char* key; float* v; } keys[] = {
         { "peluru_sampai_tumbang", &cfg.peluru }, { "kecepatan_tabrak", &cfg.kecepatan },
         { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan },
-        { "sudut_jatuh", &cfg.sudut }, { "detik_sebelum_hilang", &cfg.hilang }, { "rem_mobil_persen", &cfg.rem } };
+        { "tinggi_batang", &cfg.tinggi }, { "radius_batang", &cfg.radius }, { "hilang_setelah_detik", &cfg.hilang },
+        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji } };
     FILE* f = fopen(DIR "TreeFall.ini", "r");
     if (!f)
     {
@@ -43,7 +45,6 @@ static void LoadConfig()
     fclose(f);
 }
 
-struct V3 { float x, y, z; };
 struct Matrix { V3 right; uint32_t flags; V3 up; uint32_t p1; V3 at; uint32_t p2; V3 pos; uint32_t p3; };
 
 static void (*UpdateFrame)(void*);
@@ -51,8 +52,12 @@ static void (*AddWood)(void*, V3&, V3&, int, float);
 static bool (*LineOfSight)(const V3&, const V3&, void*, void**, bool, bool, bool, bool, bool, bool, bool, bool);
 static void* (*FindPlayerVehicle)(int, bool);
 static void* fx;
+static void* (*GetPad)(int);
+static int (*PadAttack)(void*, void*, bool);
+static void* (*FindPlayerPed)(int);
+static int nextSlot;
 
-struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground, rest; };
+struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground, rest, hp; int slot; V3 from, to; };
 static Tree trees[24];
 static int nextTree;
 
@@ -85,32 +90,83 @@ static void Chips(V3 pos, V3 dir, int count)
     if (AddWood && fx && count > 0) AddWood(fx, pos, dir, count, 1.0f);
 }
 
-static void Fall(Tree* t, float dx, float dy, float startSpeed = 0.35f)
+static bool Ray(V3 a, V3 b, V3* point, void** ent)
+{
+    alignas(8) unsigned char col[128] = {};
+    void* e = nullptr;
+    if (!LineOfSight(a, b, col, &e, true, false, false, true, true, false, false, false)) return false;
+    if (point) *point = *(V3*)col;
+    if (ent) *ent = e;
+    return true;
+}
+
+static void Fall(Tree* t, float dx, float dy, float speed = 0.3f)
 {
     if (t->falling || t->rest < 0) return;
     float len = sqrtf(dx * dx + dy * dy);
-    t->dir = len > 0.01f ? V3{ dx / len, dy / len, 0 } : V3{ 1, 0, 0 };
+    V3 dir = len > 0.01f ? V3{ dx / len, dy / len, 0 } : V3{ 1, 0, 0 };
     t->falling = true;
-    t->speed = startSpeed;
-    *(uint32_t*)((uintptr_t)t->ent + 0x1C) &= ~1u; // matikan tabrakan (bUsesCollision)
-    // cari tanah di pangkal pohon (tabrakan pohon sudah mati, jadi sinar menembusnya)
-    V3 top = t->base.pos, bottom = t->base.pos;
+    t->dir = dir;
+    *(uint32_t*)((uintptr_t)t->ent + 0x1C) &= ~1u; // tabrakan game diganti tabrakan dari Jolt
+
+    V3 base = t->base.pos, hit;
+    V3 top = base, bottom = base;
     top.z += 1.0f; bottom.z -= 20.0f;
-    alignas(8) unsigned char col[128] = {};
-    void* hit = nullptr;
-    t->ground = LineOfSight(top, bottom, col, &hit, true, false, false, false, false, false, false, false)
-              ? ((V3*)col)->z : t->base.pos.z - 2.0f;
-    V3 p = t->base.pos; p.z = t->ground + 1.0f;
-    Chips(p, t->dir, (int)cfg.serpihan * 3);
+    t->ground = Ray(top, bottom, &hit, nullptr) ? hit.z : base.z - 2.0f;
+    base.z = t->ground;
+
+    float ground[GRID * GRID];
+    for (int y = 0; y < GRID; ++y)
+        for (int x = 0; x < GRID; ++x)
+        {
+            V3 a = { base.x + (x - GRID / 2) * STEP, base.y + (y - GRID / 2) * STEP, base.z + 4.0f };
+            V3 b = { a.x, a.y, base.z - 10.0f };
+            ground[y * GRID + x] = Ray(a, b, &hit, nullptr) ? hit.z : base.z;
+        }
+    float height = cfg.tinggi < 2 ? 2 : cfg.tinggi > 20 ? 20 : cfg.tinggi;
+    float radius = cfg.radius < 0.15f ? 0.15f : cfg.radius > 1.5f ? 1.5f : cfg.radius;
+
+    t->slot = nextSlot;
+    nextSlot = (nextSlot + 1) % TREES;
+    for (Tree& o : trees) // slot lama: biarkan pohonnya diam di posisi terakhir
+        if (&o != t && o.falling && o.slot == t->slot) { o.falling = false; o.rest = -1; }
+    PhysAdd(t->slot, base, height, radius, ground, dir, speed);
+    t->from = base;
+    t->to = { base.x, base.y, base.z + height };
+    Chips({ base.x, base.y, base.z + 1.0f }, dir, (int)cfg.serpihan * 3);
     Log("TUMBANG model=%d pusat=%.2f tanah=%.2f", t->model, t->base.pos.z, t->ground);
 }
 
-// Putar vektor ke arah jatuh
-static V3 Tilt(V3 v, V3 d, float a)
+// Batang rebah dibuat padat: dorong keluar apa pun yang menembusnya
+static bool PushOut(V3& p, float reach)
 {
-    float along = v.x * d.x + v.y * d.y, c = cosf(a), s = sinf(a);
-    float na = along * c + v.z * s, nz = v.z * c - along * s;
-    return { v.x + d.x * (na - along), v.y + d.y * (na - along), nz };
+    bool pushed = false;
+    for (Tree& t : trees)
+    {
+        if (!t.ent || (!t.falling && t.rest >= 0)) continue;
+        V3 a = t.from, b = t.to;
+        float x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
+        float len2 = x * x + y * y + z * z;
+        if (len2 < 1 || z * z > 0.5f * len2) continue; // masih tegak / belum rebah
+        float k = ((p.x - a.x) * x + (p.y - a.y) * y) / (x * x + y * y);
+        if (k < 0 || k > 1) continue;
+        float dx = p.x - (a.x + x * k), dy = p.y - (a.y + y * k), dz = p.z - (a.z + z * k);
+        float d = sqrtf(dx * dx + dy * dy), min = cfg.radius + reach;
+        if (d >= min || d < 0.01f || fabsf(dz) > 1.6f) continue;
+        p.x += dx / d * (min - d);
+        p.y += dy / d * (min - d);
+        pushed = true;
+    }
+    return pushed;
+}
+
+static void Damage(void* ent, V3 point, V3 away, float amount)
+{
+    Tree* t = Get(ent);
+    if (t->falling || t->rest < 0) return;
+    Chips(point, { -away.x, -away.y, 0.3f }, (int)cfg.serpihan);
+    t->hp += amount;
+    if (t->hp >= cfg.peluru) Fall(t, away.x, away.y);
 }
 
 // Kurangi laju mobil. Offset kecepatan dicek dulu: harus cocok dengan laju terukur
@@ -142,38 +198,51 @@ static void Update()
     lastTime = now;
     if (dt <= 0 || dt > 0.25f) { lastVehicle = nullptr; return; }
 
+    PhysStep(dt < 0.05f ? dt : 0.05f);
     for (Tree& t : trees)
     {
         if (!t.ent || !t.falling) continue;
-        if (FrameOf(t.ent) != t.frame || ModelOf(t.ent) != t.model) { t.ent = nullptr; continue; } // sudah dimuat ulang
-        float limit = (cfg.sudut < 10 ? 10 : cfg.sudut > 85 ? 85 : cfg.sudut) * 0.0174533f;
-        if (t.rest > 0 || t.angle >= limit) // sudah rebah: serpihan lalu hilang
+        if (FrameOf(t.ent) != t.frame || ModelOf(t.ent) != t.model) // sudah dimuat ulang
         {
-            t.angle = limit;
-            t.rest += dt;
-            if (t.rest >= cfg.hilang)
-            {
-                V3 c = t.base.pos;
-                Chips(c, t.dir, (int)cfg.serpihan * 3);
-                *(uint32_t*)((uintptr_t)t.ent + 0x1C) &= ~0x80u; // sembunyikan (bIsVisible)
-                t.falling = false; // tetap tercatat supaya tidak tumbang dua kali
-                t.rest = -1;
-                continue;
-            }
+            PhysRemove(t.slot); t.ent = nullptr; continue;
         }
-        else t.speed += 2.5f * sinf(t.angle + 0.1f) * dt; // gravitasi: makin miring makin cepat
-        if (t.rest <= 0) t.angle += t.speed * dt;
-        if (t.angle > limit) t.angle = limit;
         Matrix* m = (Matrix*)((uintptr_t)t.frame + 0x10);
-        m->right = Tilt(t.base.right, t.dir, t.angle);
-        m->up = Tilt(t.base.up, t.dir, t.angle);
-        m->at = Tilt(t.base.at, t.dir, t.angle);
-        V3 arm = { 0, 0, t.base.pos.z - t.ground }; // dari pangkal ke pusat model
-        V3 r = Tilt(arm, t.dir, t.angle);
-        m->pos = { t.base.pos.x + r.x, t.base.pos.y + r.y, t.ground + r.z };
+        m->right = PhysVector(t.slot, t.base.right);
+        m->up = PhysVector(t.slot, t.base.up);
+        m->at = PhysVector(t.slot, t.base.at);
+        m->pos = PhysPoint(t.slot, t.base.pos);
         m->flags = 0;
         UpdateFrame(t.frame);
+        V3 foot = { t.base.pos.x, t.base.pos.y, t.ground };
+        float h = sqrtf((t.to.x - t.from.x) * (t.to.x - t.from.x) + (t.to.y - t.from.y) * (t.to.y - t.from.y) +
+                        (t.to.z - t.from.z) * (t.to.z - t.from.z));
+        t.from = PhysPoint(t.slot, foot);
+        t.to = PhysPoint(t.slot, { foot.x, foot.y, foot.z + h });
+        t.rest += dt;
+        if (cfg.hilang > 0 && t.rest >= cfg.hilang)
+        {
+            Chips(t.from, t.dir, (int)cfg.serpihan * 3);
+            *(uint32_t*)((uintptr_t)t.ent + 0x1C) &= ~0x80u;
+            PhysRemove(t.slot); t.ent = nullptr;
+        }
     }
+
+    // pukulan / chainsaw: tombol serang ditahan dan ada pohon tepat di depan CJ
+    void* ped = FindPlayerPed(-1);
+    Matrix* pm = ped ? *(Matrix**)((uintptr_t)ped + 0x14) : nullptr;
+    if (!pm) return;
+    static float sawTimer;
+    sawTimer += dt;
+    void* pad = GetPad ? GetPad(0) : nullptr;
+    if (pad && PadAttack && PadAttack(pad, ped, false) && cfg.gergaji > 0 && sawTimer >= 1.0f / cfg.gergaji)
+    {
+        sawTimer = 0;
+        V3 a = pm->pos, b = { a.x + pm->up.x * 1.8f, a.y + pm->up.y * 1.8f, a.z }, hit;
+        void* e = nullptr;
+        if (Ray(a, b, &hit, &e) && IsTree(e)) Damage(e, hit, pm->up, 1);
+    }
+    if (!FindPlayerVehicle(-1, false) && PushOut(pm->pos, 0.35f))
+        UpdateFrame(FrameOf(ped));
 
     // mobil pemain menabrak pohon
     void* car = FindPlayerVehicle(-1, false);
@@ -181,12 +250,19 @@ static void Update()
     Matrix* cm = *(Matrix**)((uintptr_t)car + 0x14);
     if (!cm) return;
     V3 p = cm->pos;
+    if (PushOut(cm->pos, 1.0f))
+    {
+        float* move = (float*)((uintptr_t)car + 0x48);
+        float speed = sqrtf(move[0] * move[0] + move[1] * move[1]);
+        if (speed < 5.0f) { move[0] *= 0.8f; move[1] *= 0.8f; }
+        p = cm->pos;
+    }
     if (car == lastVehicle)
     {
         float vx = (p.x - lastCar.x) / dt, vy = (p.y - lastCar.y) / dt, v = sqrtf(vx * vx + vy * vy);
         if (v >= cfg.kecepatan && v < 90)
         {
-            float nx = vx / v, ny = vy / v, ahead = 2.0f + v * 0.03f;
+            float nx = vx / v, ny = vy / v, ahead = 3.0f + v * 0.15f;
             for (int i = -1; i <= 1; ++i) // tiga sinar: kiri, tengah, kanan
             {
                 V3 a = { p.x - ny * i * 0.9f, p.y + nx * i * 0.9f, p.z };
@@ -224,13 +300,11 @@ DECL_HOOKv(BulletImpact, void* weapon, void* owner, void* victim, V3* start, V3*
     if (!IsTree(victim)) return;
 
     LoadConfig();
-    Tree* t = Get(victim);
-    V3 hit = *(V3*)col; // titik kena
-    V3 back = { start->x - end->x, start->y - end->y, 0.3f };
-    float len = sqrtf(back.x * back.x + back.y * back.y) + 0.001f;
-    back.x /= len; back.y /= len;
-    Chips(hit, back, (int)cfg.serpihan); // kulit kayu terkelupas
-    if (++t->hits >= (int)cfg.peluru) Fall(t, -back.x, -back.y);
+    V3 hit = *(V3*)col;
+    V3 away = { end->x - start->x, end->y - start->y, 0 };
+    float len = sqrtf(away.x * away.x + away.y * away.y) + 0.001f;
+    away.x /= len; away.y /= len;
+    Damage(victim, hit, away, 1);
 }
 
 ON_MOD_LOAD()
@@ -244,9 +318,15 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.3: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.4: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
+    SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
+    SETSYM_TO(PadAttack, game, "_ZN4CPad9GetWeaponEP4CPedb");
+    SETSYM_TO(FindPlayerPed, game, "_Z13FindPlayerPedi");
+    Log("pad=%d serang=%d pemain=%d", !!GetPad, !!PadAttack, !!FindPlayerPed);
+    if (!FindPlayerPed) return;
+    PhysInit();
     LoadConfig();
     HOOKSYM(BulletImpact, game, bullet);
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
