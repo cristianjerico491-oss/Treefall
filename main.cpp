@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 0.9, User)
+MYMOD(com.user.treefall, TreeFall, 1.0, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -274,7 +274,7 @@ static bool IsBike(int model)
 }
 
 // Satu sabetan/pukulan: batang rebah terhentak, batang berdiri terkikis
-static void Melee(Matrix* pm)
+static const char* Melee(Matrix* pm)
 {
     V3 a = pm->pos, f = pm->up;
     V3 tip = { a.x + f.x * 1.1f, a.y + f.y * 1.1f, a.z - 0.4f };
@@ -290,8 +290,7 @@ static void Melee(Matrix* pm)
         if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
         Chips(c, { -f.x, -f.y, 0.5f }, (int)cfg.serpihan);
         PhysKick(t.slot, c, { f.x * 350, f.y * 350, 150 });
-        Log("serang batang rebah");
-        return;
+        return "batang rebah";
     }
     static const float side[] = { 0, -0.5f, 0.5f }; // lurus, agak kiri, agak kanan
     for (float s : side)
@@ -300,8 +299,9 @@ static void Melee(Matrix* pm)
             V3 from = { a.x, a.y, a.z + h };
             V3 to = { from.x + (f.x - f.y * s) * 2.0f, from.y + (f.y + f.x * s) * 2.0f, from.z };
             V3 hit; void* e = nullptr;
-            if (Ray(from, to, &hit, &e) && IsTree(e)) { Damage(e, hit, f, 1); return; }
+            if (Ray(from, to, &hit, &e) && IsTree(e)) { Damage(e, hit, f, 1); return "pohon"; }
         }
+    return "meleset";
 }
 
 // Selama menyerang, CJ ditahan supaya gergaji berhenti di permukaan batang
@@ -322,6 +322,26 @@ static bool HoldBack(Matrix* pm)
         return true;
     }
     return moved;
+}
+
+// Beberapa sumber sinyal serangan, karena tiap senjata jarak dekat beda jalurnya
+static int (*PadMeleeDown)(void*);
+static int (*PadMeleeHeld)(void*);
+static int (*PadFireAny)(void*);
+static float meleeFired; // diisi saat game menjalankan CWeapon::Fire untuk senjata jarak dekat
+
+static int Signals(void* pad, void* ped, float dt)
+{
+    int bits = 0;
+    if (pad)
+    {
+        if (PadAttack && (PadAttack(pad, ped, false) & 0xFF)) bits |= 1;
+        if (PadFireAny && (PadFireAny(pad) & 0xFF)) bits |= 2;
+        if (PadMeleeDown && (PadMeleeDown(pad) & 0xFF)) bits |= 4;
+        if (PadMeleeHeld && (PadMeleeHeld(pad) & 0xFF)) bits |= 8;
+    }
+    if (meleeFired > 0) { meleeFired -= dt; bits |= 16; }
+    return bits;
 }
 
 static void Update()
@@ -369,13 +389,16 @@ static void Update()
     static float sawTimer;
     sawTimer += dt;
     void* pad = GetPad ? GetPad(0) : nullptr;
-    bool attacking = pad && PadAttack && PadAttack(pad, ped, false);
+    int bits = Signals(pad, ped, dt);
+    bool attacking = bits != 0;
     if (attacking && !FindPlayerVehicle(-1, false) && HoldBack(pm))
         UpdateFrame(FrameOf(ped));
     if (attacking && cfg.gergaji > 0 && sawTimer >= 1.0f / cfg.gergaji)
     {
         sawTimer = 0;
-        Melee(pm);
+        const char* result = Melee(pm);
+        static int logged;
+        if (logged < 60) { ++logged; Log("serang sinyal=%d: %s", bits, result); }
     }
     if (!FindPlayerVehicle(-1, false) && PushOut(pm->pos, 0.35f))
         UpdateFrame(FrameOf(ped));
@@ -437,6 +460,14 @@ DECL_HOOKv(TreeWind, void* entity)
     TreeWind(entity);
 }
 
+DECL_HOOK(bool, WeaponFire, void* weapon, void* owner, V3* a, V3* b, void* target, V3* c, V3* d)
+{
+    bool result = WeaponFire(weapon, owner, a, b, target, c, d);
+    int type = weapon ? *(int*)weapon : 0; // 1..15 = senjata jarak dekat, termasuk gergaji
+    if (type >= 1 && type <= 15 && FindPlayerPed && owner == FindPlayerPed(-1)) meleeFired = 0.3f;
+    return result;
+}
+
 DECL_HOOKv(GameProcess)
 {
     GameProcess();
@@ -470,7 +501,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.9: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 1.0: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
@@ -484,6 +515,12 @@ ON_MOD_LOAD()
     Log("angin=%d", !!aml->GetSym(game, wind));
     HOOKSYM(TreeWind, game, wind);
     SETSYM_TO(ForAllAtomics, game, "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_");
+    SETSYM_TO(PadMeleeDown, game, "_ZN4CPad19MeleeAttackJustDownEv");
+    SETSYM_TO(PadMeleeHeld, game, "_ZN4CPad14GetMeleeAttackEv");
+    SETSYM_TO(PadFireAny, game, "_ZN4CPad9GetWeaponEv");
+    const char* fire = "_ZN7CWeapon4FireEP7CEntityP7CVectorS3_S1_S3_S3_";
+    Log("melee: down=%d held=%d any=%d fire=%d", !!PadMeleeDown, !!PadMeleeHeld, !!PadFireAny, !!aml->GetSym(game, fire));
+    HOOKSYM(WeaponFire, game, fire);
     HOOKSYM(BulletImpact, game, bullet);
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
 }
