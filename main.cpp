@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 0.4, User)
+MYMOD(com.user.treefall, TreeFall, 0.5, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -285,6 +285,14 @@ static void Update()
     lastCar = p;
 }
 
+// Game menimpa sumbu tegak pohon untuk goyang angin. Pada pohon rebah itu membuatnya gepeng
+DECL_HOOKv(TreeWind, void* entity)
+{
+    for (const Tree& t : trees)
+        if (t.ent == entity && (t.falling || t.rest < 0) && FrameOf(entity) == t.frame) return;
+    TreeWind(entity);
+}
+
 DECL_HOOKv(GameProcess)
 {
     GameProcess();
@@ -318,7 +326,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.4: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.5: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
@@ -328,6 +336,9 @@ ON_MOD_LOAD()
     if (!FindPlayerPed) return;
     PhysInit();
     LoadConfig();
+    const char* wind = "_ZN7CEntity25ModifyMatrixForTreeInWindEv";
+    Log("angin=%d", !!aml->GetSym(game, wind));
+    HOOKSYM(TreeWind, game, wind);
     HOOKSYM(BulletImpact, game, bullet);
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
 }
