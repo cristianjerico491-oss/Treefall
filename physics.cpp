@@ -47,7 +47,7 @@ void PhysRemove(int i)
         if (!id->IsInvalid()) { bi.RemoveBody(*id); bi.DestroyBody(*id); *id = BodyID(); }
 }
 
-void PhysAdd(int i, V3 base, float height, float radius, const float* h, V3 dir, float speed)
+void PhysAdd(int i, V3 base, float height, float radius, const float* h, V3 dir, float speed, float lean)
 {
     PhysRemove(i);
     Slot& s = slots[i];
@@ -89,7 +89,22 @@ void PhysAdd(int i, V3 base, float height, float radius, const float* h, V3 dir,
     bi.SetAngularVelocity(s.trunk, w);
     bi.SetLinearVelocity(s.trunk, w.Cross(Vec3(bi.GetCenterOfMassPosition(s.trunk)) - pivot));
     s.start = Mat44(bi.GetWorldTransform(s.trunk));
-    s.delta = Mat44::sIdentity();
+    // mulai dari posisi yang sudah miring, supaya tidak meloncat tegak dulu
+    Vec3 axis = Vec3::sAxisZ().Cross(Vec3(dir.x, dir.y, 0));
+    if (lean > 0 && axis.LengthSq() > 0.5f)
+    {
+        Quat q = Quat::sRotation(axis.Normalized(), lean);
+        Vec3 com = Vec3(bi.GetPosition(s.trunk));
+        bi.SetPositionAndRotation(s.trunk, RVec3(pivot + q * (com - pivot)),
+                                  (q * bi.GetRotation(s.trunk)).Normalized(), EActivation::Activate);
+    }
+    s.delta = Mat44(bi.GetWorldTransform(s.trunk)) * s.start.InversedRotationTranslation();
+}
+
+void PhysKick(int i, V3 p, V3 f)
+{
+    if (!slots[i].trunk.IsInvalid())
+        sys->GetBodyInterface().AddImpulse(slots[i].trunk, Vec3(f.x, f.y, f.z), RVec3(p.x, p.y, p.z));
 }
 
 void PhysStep(float dt)

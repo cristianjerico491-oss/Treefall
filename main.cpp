@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 0.8, User)
+MYMOD(com.user.treefall, TreeFall, 0.9, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -20,15 +20,15 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 
-struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji, jarak; };
-static Config cfg = { 6, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8, 1.0f };
+struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji, jarak, miring; };
+static Config cfg = { 12, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8, 1.0f, 4 };
 static void LoadConfig()
 {
     struct { const char* key; float* v; } keys[] = {
         { "peluru_sampai_tumbang", &cfg.peluru }, { "kecepatan_tabrak", &cfg.kecepatan },
         { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan },
         { "tinggi_batang", &cfg.tinggi }, { "radius_batang", &cfg.radius }, { "hilang_setelah_detik", &cfg.hilang },
-        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji }, { "jarak_gergaji", &cfg.jarak } };
+        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji }, { "jarak_gergaji", &cfg.jarak }, { "miring_per_tahap", &cfg.miring } };
     FILE* f = fopen(DIR "TreeFall.ini", "r");
     if (!f)
     {
@@ -57,7 +57,7 @@ static int (*PadAttack)(void*, void*, bool);
 static void* (*FindPlayerPed)(int);
 static int nextSlot;
 
-struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground, rest, hp; int slot; V3 from, to; };
+struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground, rest, hp; int slot; V3 from, to; int stage; float lean, leanVel; };
 static Tree trees[24];
 static int nextTree;
 
@@ -76,9 +76,21 @@ static bool IsTree(void* e)
 
 static Tree* Get(void* e)
 {
-    for (Tree& t : trees) if (t.ent == e && t.model == ModelOf(e)) return &t;
-    Tree& t = trees[nextTree];
-    nextTree = (nextTree + 1) % 24;
+    Tree* found = nullptr;
+    for (Tree& t : trees)
+        if (t.ent == e)
+        {
+            if (t.model == ModelOf(e) && t.frame == FrameOf(e)) return &t;
+            if (t.falling) PhysRemove(t.slot);
+            found = &t; // data lama: isi ulang
+        }
+    for (int i = 0; !found && i < 24; ++i)
+    {
+        Tree& c = trees[nextTree];
+        nextTree = (nextTree + 1) % 24;
+        if (!c.falling) found = &c;
+    }
+    Tree& t = found ? *found : trees[0];
     t = {};
     t.ent = e; t.model = ModelOf(e); t.frame = FrameOf(e);
     t.base = *(Matrix*)((uintptr_t)t.frame + 0x10);
@@ -130,7 +142,7 @@ static void Fall(Tree* t, float dx, float dy, float speed = 0.3f)
     nextSlot = (nextSlot + 1) % TREES;
     for (Tree& o : trees) // slot lama: biarkan pohonnya diam di posisi terakhir
         if (&o != t && o.falling && o.slot == t->slot) { o.falling = false; o.rest = -1; }
-    PhysAdd(t->slot, base, height, radius, ground, dir, speed);
+    PhysAdd(t->slot, base, height, radius, ground, dir, speed, t->lean);
     t->from = base;
     t->to = { base.x, base.y, base.z + height };
     Chips({ base.x, base.y, base.z + 1.0f }, dir, (int)cfg.serpihan * 3);
@@ -160,14 +172,94 @@ static bool PushOut(V3& p, float reach)
     return pushed;
 }
 
+// ---------- Intip bentuk model (hanya membaca, dicatat sekali per model) ----------
+static void (*ForAllAtomics)(void*, void* (*)(void*, void*), void*);
+
+static void* LogAtomic(void* atomic, void* data)
+{
+    uintptr_t geo = *(uintptr_t*)((uintptr_t)atomic + 0x18);
+    if (!geo) return atomic;
+    int tris = *(int*)(geo + 0x10), verts = *(int*)(geo + 0x14);
+    if (tris > 0 && tris < 100000 && verts > 0 && verts < 100000)
+        Log("model=%d segitiga=%d titik=%d", *(int*)data, tris, verts);
+    return atomic;
+}
+
+static void Inspect(void* ent)
+{
+    static int seen[32], count;
+    int model = ModelOf(ent);
+    for (int i = 0; i < count; ++i) if (seen[i] == model) return;
+    if (count == 32) return;
+    seen[count++] = model;
+    void* obj = *(void**)((uintptr_t)ent + 0x18);
+    if (!obj) return;
+    uint8_t type = *(uint8_t*)obj; // 1 = atomic, 2 = clump
+    if (type == 1) LogAtomic(obj, &model);
+    else if (type == 2 && ForAllAtomics) ForAllAtomics(obj, LogAtomic, &model);
+}
+
 static void Damage(void* ent, V3 point, V3 away, float amount)
 {
+    Inspect(ent);
     Tree* t = Get(ent);
     if (t->falling || t->rest < 0) return;
     Chips(point, { -away.x, -away.y, 0.3f }, (int)cfg.serpihan);
+    if (t->hp == 0) // hit pertama: catat arah roboh dan tinggi tanah
+    {
+        float len = sqrtf(away.x * away.x + away.y * away.y);
+        t->dir = len > 0.01f ? V3{ away.x / len, away.y / len, 0 } : V3{ 1, 0, 0 };
+        V3 top = t->base.pos, bottom = t->base.pos, hit;
+        top.z += 1.0f; bottom.z -= 20.0f;
+        uint32_t* flags = (uint32_t*)((uintptr_t)ent + 0x1C);
+        uint32_t old = *flags;
+        *flags &= ~1u; // supaya sinar tidak kena pohon ini sendiri
+        t->ground = Ray(top, bottom, &hit, nullptr) ? hit.z : t->base.pos.z - 2.0f;
+        *flags = old;
+    }
     t->hp += amount;
-    if (t->hp >= cfg.peluru) Fall(t, away.x, away.y);
+    float need = cfg.peluru < 1 ? 1 : cfg.peluru;
+    if (t->hp >= need) { Fall(t, t->dir.x, t->dir.y, 0.05f); return; }
+    int stage = (int)(t->hp * 4 / need); // 3 tahap retak sebelum roboh
+    if (stage > t->stage)
+    {
+        t->stage = stage;
+        t->leanVel += 0.5f; // hentakan lalu bergoyang
+        V3 crack = { t->base.pos.x, t->base.pos.y, t->ground + 1.0f };
+        Chips(crack, { -t->dir.x, -t->dir.y, 0.5f }, (int)cfg.serpihan * 2);
+        Log("retak tahap %d (hit %.0f)", stage, t->hp);
+    }
 }
+
+// Pohon retak: miring bertahap dan bergoyang seperti pegas
+static void UpdateCracks(float dt)
+{
+    if (dt > 0.05f) dt = 0.05f;
+    for (Tree& t : trees)
+    {
+        if (!t.ent || t.falling || t.rest < 0 || t.stage == 0) continue;
+        if (FrameOf(t.ent) != t.frame || ModelOf(t.ent) != t.model) { t.ent = nullptr; continue; }
+        float target = t.stage * cfg.miring * 0.0174533f;
+        t.leanVel += (30.0f * (target - t.lean) - 3.0f * t.leanVel) * dt;
+        t.lean += t.leanVel * dt;
+        if (!(t.lean > -0.5f && t.lean < 0.6f)) { t.lean = target; t.leanVel = 0; }
+
+        float c = cosf(t.lean), s = sinf(t.lean);
+        auto tilt = [&](V3 v) {
+            float along = v.x * t.dir.x + v.y * t.dir.y, na = along * c + v.z * s;
+            return V3{ v.x + t.dir.x * (na - along), v.y + t.dir.y * (na - along), v.z * c - along * s };
+        };
+        Matrix* m = (Matrix*)((uintptr_t)t.frame + 0x10);
+        V3 arm = tilt({ 0, 0, t.base.pos.z - t.ground });
+        m->right = tilt(t.base.right);
+        m->up = tilt(t.base.up);
+        m->at = tilt(t.base.at);
+        m->pos = { t.base.pos.x + arm.x, t.base.pos.y + arm.y, t.ground + arm.z };
+        m->flags = 0;
+        UpdateFrame(t.frame);
+    }
+}
+
 
 static double lastTime;
 static V3 lastCar;
@@ -240,6 +332,7 @@ static void Update()
     lastTime = now;
     if (dt <= 0 || dt > 0.25f) { lastVehicle = nullptr; return; }
 
+    UpdateCracks(dt);
     PhysStep(dt < 0.05f ? dt : 0.05f);
     for (Tree& t : trees)
     {
@@ -340,7 +433,7 @@ static void Update()
 DECL_HOOKv(TreeWind, void* entity)
 {
     for (const Tree& t : trees)
-        if (t.ent == entity && (t.falling || t.rest < 0) && FrameOf(entity) == t.frame) return;
+        if (t.ent == entity && (t.falling || t.rest < 0 || t.stage > 0) && FrameOf(entity) == t.frame) return;
     TreeWind(entity);
 }
 
@@ -377,7 +470,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.8: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.9: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
@@ -390,6 +483,7 @@ ON_MOD_LOAD()
     const char* wind = "_ZN7CEntity25ModifyMatrixForTreeInWindEv";
     Log("angin=%d", !!aml->GetSym(game, wind));
     HOOKSYM(TreeWind, game, wind);
+    SETSYM_TO(ForAllAtomics, game, "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_");
     HOOKSYM(BulletImpact, game, bullet);
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
 }
