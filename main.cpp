@@ -7,7 +7,7 @@
 #include <time.h>
 #include <math.h>
 
-MYMOD(com.user.treefall, TreeFall, 0.2, User)
+MYMOD(com.user.treefall, TreeFall, 0.3, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -19,19 +19,20 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 
-struct Config { float peluru, kecepatan, idMin, idMax, serpihan; };
-static Config cfg = { 6, 12, 615, 792, 12 };
+struct Config { float peluru, kecepatan, idMin, idMax, serpihan, sudut, hilang, rem; };
+static Config cfg = { 6, 12, 615, 792, 12, 55, 0.3f, 50 };
 static void LoadConfig()
 {
     struct { const char* key; float* v; } keys[] = {
         { "peluru_sampai_tumbang", &cfg.peluru }, { "kecepatan_tabrak", &cfg.kecepatan },
-        { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan } };
+        { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan },
+        { "sudut_jatuh", &cfg.sudut }, { "detik_sebelum_hilang", &cfg.hilang }, { "rem_mobil_persen", &cfg.rem } };
     FILE* f = fopen(DIR "TreeFall.ini", "r");
     if (!f)
     {
         f = fopen(DIR "TreeFall.ini", "w");
         if (!f) return;
-        for (auto& k : keys) fprintf(f, "%s=%.0f\n", k.key, *k.v);
+        for (auto& k : keys) fprintf(f, "%s=%g\n", k.key, *k.v);
         fclose(f);
         return;
     }
@@ -51,7 +52,7 @@ static bool (*LineOfSight)(const V3&, const V3&, void*, void**, bool, bool, bool
 static void* (*FindPlayerVehicle)(int, bool);
 static void* fx;
 
-struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground; };
+struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground, rest; };
 static Tree trees[24];
 static int nextTree;
 
@@ -86,7 +87,7 @@ static void Chips(V3 pos, V3 dir, int count)
 
 static void Fall(Tree* t, float dx, float dy, float startSpeed = 0.35f)
 {
-    if (t->falling) return;
+    if (t->falling || t->rest < 0) return;
     float len = sqrtf(dx * dx + dy * dy);
     t->dir = len > 0.01f ? V3{ dx / len, dy / len, 0 } : V3{ 1, 0, 0 };
     t->falling = true;
@@ -112,6 +113,23 @@ static V3 Tilt(V3 v, V3 d, float a)
     return { v.x + d.x * (na - along), v.y + d.y * (na - along), nz };
 }
 
+// Kurangi laju mobil. Offset kecepatan dicek dulu: harus cocok dengan laju terukur
+static void Brake(void* car, float vx, float vy)
+{
+    float* move = (float*)((uintptr_t)car + 0x48); // m_vecMoveSpeed, satuan meter per 1/50 detik
+    float mx = move[0] * 50, my = move[1] * 50;
+    float err = sqrtf((mx - vx) * (mx - vx) + (my - vy) * (my - vy));
+    if (!(err < 0.35f * sqrtf(vx * vx + vy * vy)))
+    {
+        Log("rem batal: laju terbaca %.1f,%.1f terukur %.1f,%.1f", mx, my, vx, vy);
+        return;
+    }
+    float keep = 1.0f - (cfg.rem > 90 ? 90 : cfg.rem) / 100.0f;
+    move[0] *= keep;
+    move[1] *= keep;
+    Log("mobil direm");
+}
+
 static double lastTime;
 static V3 lastCar;
 static void* lastVehicle;
@@ -128,13 +146,24 @@ static void Update()
     {
         if (!t.ent || !t.falling) continue;
         if (FrameOf(t.ent) != t.frame || ModelOf(t.ent) != t.model) { t.ent = nullptr; continue; } // sudah dimuat ulang
-        t.speed += 2.5f * sinf(t.angle + 0.1f) * dt; // gravitasi: makin miring makin cepat
-        t.angle += t.speed * dt;
-        if (t.angle > 1.5f)
+        float limit = (cfg.sudut < 10 ? 10 : cfg.sudut > 85 ? 85 : cfg.sudut) * 0.0174533f;
+        if (t.rest > 0 || t.angle >= limit) // sudah rebah: serpihan lalu hilang
         {
-            t.angle = 1.5f;
-            t.speed = t.speed > 0.4f ? -t.speed * 0.25f : 0; // memantul kecil
+            t.angle = limit;
+            t.rest += dt;
+            if (t.rest >= cfg.hilang)
+            {
+                V3 c = t.base.pos;
+                Chips(c, t.dir, (int)cfg.serpihan * 3);
+                *(uint32_t*)((uintptr_t)t.ent + 0x1C) &= ~0x80u; // sembunyikan (bIsVisible)
+                t.falling = false; // tetap tercatat supaya tidak tumbang dua kali
+                t.rest = -1;
+                continue;
+            }
         }
+        else t.speed += 2.5f * sinf(t.angle + 0.1f) * dt; // gravitasi: makin miring makin cepat
+        if (t.rest <= 0) t.angle += t.speed * dt;
+        if (t.angle > limit) t.angle = limit;
         Matrix* m = (Matrix*)((uintptr_t)t.frame + 0x10);
         m->right = Tilt(t.base.right, t.dir, t.angle);
         m->up = Tilt(t.base.up, t.dir, t.angle);
@@ -165,7 +194,14 @@ static void Update()
                 alignas(8) unsigned char col[128] = {};
                 void* hit = nullptr;
                 if (LineOfSight(a, b, col, &hit, true, false, false, true, true, false, false, false) && IsTree(hit))
-                    Fall(Get(hit), nx, ny, 1.0f + v * 0.08f);
+                {
+                    Tree* t = Get(hit);
+                    if (!t->falling && t->rest >= 0)
+                    {
+                        Fall(t, nx, ny, 1.0f + v * 0.08f);
+                        Brake(car, vx, vy);
+                    }
+                }
             }
         }
     }
@@ -208,7 +244,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.2: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.3: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     LoadConfig();
