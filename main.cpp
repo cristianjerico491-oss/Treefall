@@ -7,7 +7,7 @@
 #include <time.h>
 #include <math.h>
 
-MYMOD(com.user.treefall, TreeFall, 0.1, User)
+MYMOD(com.user.treefall, TreeFall, 0.2, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -51,7 +51,7 @@ static bool (*LineOfSight)(const V3&, const V3&, void*, void**, bool, bool, bool
 static void* (*FindPlayerVehicle)(int, bool);
 static void* fx;
 
-struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; };
+struct Tree { void* ent; int model, hits; float angle, speed; bool falling; V3 dir; Matrix base; void* frame; float ground; };
 static Tree trees[24];
 static int nextTree;
 
@@ -84,17 +84,24 @@ static void Chips(V3 pos, V3 dir, int count)
     if (AddWood && fx && count > 0) AddWood(fx, pos, dir, count, 1.0f);
 }
 
-static void Fall(Tree* t, float dx, float dy)
+static void Fall(Tree* t, float dx, float dy, float startSpeed = 0.35f)
 {
     if (t->falling) return;
     float len = sqrtf(dx * dx + dy * dy);
     t->dir = len > 0.01f ? V3{ dx / len, dy / len, 0 } : V3{ 1, 0, 0 };
     t->falling = true;
-    t->speed = 0.35f;
+    t->speed = startSpeed;
     *(uint32_t*)((uintptr_t)t->ent + 0x1C) &= ~1u; // matikan tabrakan (bUsesCollision)
-    V3 p = t->base.pos; p.z += 1.0f;
+    // cari tanah di pangkal pohon (tabrakan pohon sudah mati, jadi sinar menembusnya)
+    V3 top = t->base.pos, bottom = t->base.pos;
+    top.z += 1.0f; bottom.z -= 20.0f;
+    alignas(8) unsigned char col[128] = {};
+    void* hit = nullptr;
+    t->ground = LineOfSight(top, bottom, col, &hit, true, false, false, false, false, false, false, false)
+              ? ((V3*)col)->z : t->base.pos.z - 2.0f;
+    V3 p = t->base.pos; p.z = t->ground + 1.0f;
     Chips(p, t->dir, (int)cfg.serpihan * 3);
-    Log("TUMBANG model=%d", t->model);
+    Log("TUMBANG model=%d pusat=%.2f tanah=%.2f", t->model, t->base.pos.z, t->ground);
 }
 
 // Putar vektor ke arah jatuh
@@ -132,6 +139,9 @@ static void Update()
         m->right = Tilt(t.base.right, t.dir, t.angle);
         m->up = Tilt(t.base.up, t.dir, t.angle);
         m->at = Tilt(t.base.at, t.dir, t.angle);
+        V3 arm = { 0, 0, t.base.pos.z - t.ground }; // dari pangkal ke pusat model
+        V3 r = Tilt(arm, t.dir, t.angle);
+        m->pos = { t.base.pos.x + r.x, t.base.pos.y + r.y, t.ground + r.z };
         m->flags = 0;
         UpdateFrame(t.frame);
     }
@@ -147,7 +157,7 @@ static void Update()
         float vx = (p.x - lastCar.x) / dt, vy = (p.y - lastCar.y) / dt, v = sqrtf(vx * vx + vy * vy);
         if (v >= cfg.kecepatan && v < 90)
         {
-            float nx = vx / v, ny = vy / v, ahead = 2.5f + v * 0.08f;
+            float nx = vx / v, ny = vy / v, ahead = 2.0f + v * 0.03f;
             for (int i = -1; i <= 1; ++i) // tiga sinar: kiri, tengah, kanan
             {
                 V3 a = { p.x - ny * i * 0.9f, p.y + nx * i * 0.9f, p.z };
@@ -155,7 +165,7 @@ static void Update()
                 alignas(8) unsigned char col[128] = {};
                 void* hit = nullptr;
                 if (LineOfSight(a, b, col, &hit, true, false, false, true, true, false, false, false) && IsTree(hit))
-                    Fall(Get(hit), nx, ny);
+                    Fall(Get(hit), nx, ny, 1.0f + v * 0.08f);
             }
         }
     }
@@ -198,7 +208,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 0.1: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 0.2: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     LoadConfig();
