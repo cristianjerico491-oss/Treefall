@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 1.0, User)
+MYMOD(com.user.treefall, TreeFall, 1.1, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -20,15 +20,15 @@ static void Log(const char* fmt, ...)
     fputc('\n', f); fclose(f);
 }
 
-struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji, jarak, miring; };
-static Config cfg = { 12, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8, 1.0f, 4 };
+struct Config { float peluru, kecepatan, idMin, idMax, serpihan, tinggi, radius, hilang, rem, gergaji, jarak, miring, penghalang; };
+static Config cfg = { 12, 8, 615, 792, 12, 7, 0.4f, 0, 50, 8, 1.0f, 4, 0 };
 static void LoadConfig()
 {
     struct { const char* key; float* v; } keys[] = {
         { "peluru_sampai_tumbang", &cfg.peluru }, { "kecepatan_tabrak", &cfg.kecepatan },
         { "id_pohon_min", &cfg.idMin }, { "id_pohon_max", &cfg.idMax }, { "serpihan", &cfg.serpihan },
         { "tinggi_batang", &cfg.tinggi }, { "radius_batang", &cfg.radius }, { "hilang_setelah_detik", &cfg.hilang },
-        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji }, { "jarak_gergaji", &cfg.jarak }, { "miring_per_tahap", &cfg.miring } };
+        { "rem_mobil_persen", &cfg.rem }, { "hit_gergaji_per_detik", &cfg.gergaji }, { "jarak_gergaji", &cfg.jarak }, { "miring_per_tahap", &cfg.miring }, { "tinggi_penghalang", &cfg.penghalang } };
     FILE* f = fopen(DIR "TreeFall.ini", "r");
     if (!f)
     {
@@ -164,7 +164,9 @@ static bool PushOut(V3& p, float reach)
         if (k < 0 || k > 1) continue;
         float dx = p.x - (a.x + x * k), dy = p.y - (a.y + y * k), dz = p.z - (a.z + z * k);
         float d = sqrtf(dx * dx + dy * dy), min = cfg.radius + reach;
-        if (d >= min || d < 0.01f || fabsf(dz) > 1.6f) continue;
+        // p = pusat badan, kaki sekitar 1 m di bawahnya: kalau kaki sudah lewat batang, biarkan meloncat
+        float feet = p.z - 1.0f, top = a.z + z * k + cfg.penghalang;
+        if (d >= min || d < 0.01f || feet > top || fabsf(dz) > 2.5f) continue;
         p.x += dx / d * (min - d);
         p.y += dy / d * (min - d);
         pushed = true;
@@ -344,6 +346,32 @@ static int Signals(void* pad, void* ped, float dt)
     return bits;
 }
 
+// Cari daftar 13 senjata di data CJ dengan mencocokkan jenis senjata tiap slot
+static int CurrentWeapon(void* ped)
+{
+    static int offset;
+    static const uint64_t allowed[13] = {
+        0x3, 0x3FD, 0x1C00001, 0xE000001, 0x130000001ull, 0xC0000001ull, 0x600000001ull, 0x7800000001ull,
+        0x8000070001ull, 0xE0000000001ull, 0xFC01, 0x700000000001ull, 0x10000000001ull };
+    auto fits = [&](int off) {
+        int armed = 0;
+        for (int i = 0; i < 13; ++i)
+        {
+            int type = *(int*)((uintptr_t)ped + off + i * 0x1C);
+            if (type < 0 || type > 46 || !(allowed[i] >> type & 1)) return false;
+            if (type) ++armed;
+        }
+        return armed > 0;
+    };
+    if (!offset)
+        for (int off = 0x480; off <= 0x660 && !offset; off += 4)
+            if (fits(off)) { offset = off; Log("data senjata di 0x%X", off); }
+    if (!offset) return -1;
+    int slot = *(uint8_t*)((uintptr_t)ped + offset + 0x178); // slot yang sedang dipegang
+    if (slot > 12) return -1;
+    return *(int*)((uintptr_t)ped + offset + slot * 0x1C);
+}
+
 static void Update()
 {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -390,7 +418,10 @@ static void Update()
     sawTimer += dt;
     void* pad = GetPad ? GetPad(0) : nullptr;
     int bits = Signals(pad, ped, dt);
-    bool attacking = bits != 0;
+    int weapon = bits ? CurrentWeapon(ped) : 0;
+    bool attacking = bits != 0 && weapon >= 2 && weapon <= 15; // tangan kosong dan tinju besi tidak dihitung
+    static int lastWeapon = -99;
+    if (bits && weapon != lastWeapon) { lastWeapon = weapon; Log("senjata dipegang=%d", weapon); }
     if (attacking && !FindPlayerVehicle(-1, false) && HoldBack(pm))
         UpdateFrame(FrameOf(ped));
     if (attacking && cfg.gergaji > 0 && sawTimer >= 1.0f / cfg.gergaji)
@@ -501,7 +532,7 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 1.0: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 1.1: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
     SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
