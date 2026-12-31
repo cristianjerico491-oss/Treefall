@@ -8,7 +8,7 @@
 #include <math.h>
 #include "physics.h"
 
-MYMOD(com.user.treefall, TreeFall, 1.1, User)
+MYMOD(com.user.treefall, TreeFall, 1.2, User)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define DIR "/storage/emulated/0/Android_unprotected/data/com.rockstargames.gtasa/mods/"
@@ -52,8 +52,6 @@ static void (*AddWood)(void*, V3&, V3&, int, float);
 static bool (*LineOfSight)(const V3&, const V3&, void*, void**, bool, bool, bool, bool, bool, bool, bool, bool);
 static void* (*FindPlayerVehicle)(int, bool);
 static void* fx;
-static void* (*GetPad)(int);
-static int (*PadAttack)(void*, void*, bool);
 static void* (*FindPlayerPed)(int);
 static int nextSlot;
 
@@ -326,50 +324,66 @@ static bool HoldBack(Matrix* pm)
     return moved;
 }
 
-// Beberapa sumber sinyal serangan, karena tiap senjata jarak dekat beda jalurnya
-static int (*PadMeleeDown)(void*);
-static int (*PadMeleeHeld)(void*);
-static int (*PadFireAny)(void*);
-static float meleeFired; // diisi saat game menjalankan CWeapon::Fire untuk senjata jarak dekat
+static float meleeFired, padDown, padHeld, padFire; // waktu sinyal terakhir
 
-static int Signals(void* pad, void* ped, float dt)
+static int Signals(float dt)
 {
-    int bits = 0;
-    if (pad)
-    {
-        if (PadAttack && (PadAttack(pad, ped, false) & 0xFF)) bits |= 1;
-        if (PadFireAny && (PadFireAny(pad) & 0xFF)) bits |= 2;
-        if (PadMeleeDown && (PadMeleeDown(pad) & 0xFF)) bits |= 4;
-        if (PadMeleeHeld && (PadMeleeHeld(pad) & 0xFF)) bits |= 8;
-    }
-    if (meleeFired > 0) { meleeFired -= dt; bits |= 16; }
+    int bits = (padFire > 0 ? 1 : 0) | (padDown > 0 ? 4 : 0) | (padHeld > 0 ? 8 : 0) | (meleeFired > 0 ? 16 : 0);
+    padFire -= dt; padDown -= dt; padHeld -= dt; meleeFired -= dt;
     return bits;
 }
 
-// Cari daftar 13 senjata di data CJ dengan mencocokkan jenis senjata tiap slot
+static int weaponOffset, slotOffset = 0x178; // posisi daftar senjata di data CJ
+static int SlotOf(int t)
+{
+    static const uint8_t slot[47] = { 0,0,1,1,1,1,1,1,1,1, 10,10,10,10,10,10, 8,8,8, 0,0,0, 2,2,2, 3,3,3,
+        4,4, 5,5, 4, 6,6, 7,7,7,7, 8, 12, 9,9,9, 11,11,11 };
+    return t >= 0 && t < 47 ? slot[t] : -1;
+}
+
+// Offset dipercaya hanya kalau tiap slot cocok dan minimal dua slot berisi senjata
+static int Score(void* ped, int off)
+{
+    int armed = 0;
+    for (int i = 0; i < 13; ++i)
+    {
+        int type = *(int*)((uintptr_t)ped + off + i * 0x1C);
+        if (type < 0 || type > 46 || (type && SlotOf(type) != i)) return -1;
+        if (type) ++armed;
+    }
+    return armed;
+}
+
+// Saat CJ menembak, game memberi alamat senjatanya: dari situ posisinya pasti
+static void Calibrate(void* weapon, void* ped)
+{
+    int type = *(int*)weapon, slot = SlotOf(type);
+    if (slot < 0 || !type) return;
+    int off = (int)((uintptr_t)weapon - (uintptr_t)ped) - slot * 0x1C;
+    if (off < 0x400 || off > 0x700 || off == weaponOffset) return;
+    weaponOffset = off;
+    uint8_t* after = (uint8_t*)ped + off + 13 * 0x1C;
+    if (after[0x178 - 13 * 0x1C] != slot)
+        for (int i = 0; i < 0x20; ++i)
+            if (after[i] == slot) { slotOffset = 13 * 0x1C + i; break; }
+    Log("kalibrasi senjata: data=0x%X slot=+0x%X jenis=%d", off, slotOffset, type);
+}
+
 static int CurrentWeapon(void* ped)
 {
-    static int offset;
-    static const uint64_t allowed[13] = {
-        0x3, 0x3FD, 0x1C00001, 0xE000001, 0x130000001ull, 0xC0000001ull, 0x600000001ull, 0x7800000001ull,
-        0x8000070001ull, 0xE0000000001ull, 0xFC01, 0x700000000001ull, 0x10000000001ull };
-    auto fits = [&](int off) {
-        int armed = 0;
-        for (int i = 0; i < 13; ++i)
+    if (!weaponOffset)
+    {
+        int best = 1;
+        for (int off = 0x480; off <= 0x660; off += 4)
         {
-            int type = *(int*)((uintptr_t)ped + off + i * 0x1C);
-            if (type < 0 || type > 46 || !(allowed[i] >> type & 1)) return false;
-            if (type) ++armed;
+            int score = Score(ped, off);
+            if (score > best || (score == best && off == 0x5A4)) { best = score; weaponOffset = off; }
         }
-        return armed > 0;
-    };
-    if (!offset)
-        for (int off = 0x480; off <= 0x660 && !offset; off += 4)
-            if (fits(off)) { offset = off; Log("data senjata di 0x%X", off); }
-    if (!offset) return -1;
-    int slot = *(uint8_t*)((uintptr_t)ped + offset + 0x178); // slot yang sedang dipegang
-    if (slot > 12) return -1;
-    return *(int*)((uintptr_t)ped + offset + slot * 0x1C);
+        if (!weaponOffset) return -1;
+        Log("data senjata di 0x%X (%d senjata)", weaponOffset, best);
+    }
+    int slot = *(uint8_t*)((uintptr_t)ped + weaponOffset + slotOffset);
+    return slot > 12 ? -1 : *(int*)((uintptr_t)ped + weaponOffset + slot * 0x1C);
 }
 
 static void Update()
@@ -416,8 +430,7 @@ static void Update()
     if (!pm) return;
     static float sawTimer;
     sawTimer += dt;
-    void* pad = GetPad ? GetPad(0) : nullptr;
-    int bits = Signals(pad, ped, dt);
+    int bits = Signals(dt);
     int weapon = bits ? CurrentWeapon(ped) : 0;
     bool attacking = bits != 0 && weapon >= 2 && weapon <= 15; // tangan kosong dan tinju besi tidak dihitung
     static int lastWeapon = -99;
@@ -495,8 +508,32 @@ DECL_HOOK(bool, WeaponFire, void* weapon, void* owner, V3* a, V3* b, void* targe
 {
     bool result = WeaponFire(weapon, owner, a, b, target, c, d);
     int type = weapon ? *(int*)weapon : 0; // 1..15 = senjata jarak dekat, termasuk gergaji
-    if (type >= 1 && type <= 15 && FindPlayerPed && owner == FindPlayerPed(-1)) meleeFired = 0.3f;
+    if (FindPlayerPed && owner && owner == FindPlayerPed(-1))
+    {
+        Calibrate(weapon, owner);
+        if (type >= 2 && type <= 15) meleeFired = 0.3f;
+    }
     return result;
+}
+
+// Game sendiri yang memanggil fungsi ini; mod hanya mencatat hasilnya
+DECL_HOOK(int, PadWeapon, void* pad, void* ped, bool flag)
+{
+    int r = PadWeapon(pad, ped, flag);
+    if ((r & 0xFF) && FindPlayerPed && ped == FindPlayerPed(-1)) padFire = 0.2f;
+    return r;
+}
+DECL_HOOK(int, PadDown, void* pad)
+{
+    int r = PadDown(pad);
+    if (r & 0xFF) padDown = 0.3f;
+    return r;
+}
+DECL_HOOK(int, PadHeld, void* pad)
+{
+    int r = PadHeld(pad);
+    if (r & 0xFF) padHeld = 0.2f;
+    return r;
 }
 
 DECL_HOOKv(GameProcess)
@@ -532,13 +569,11 @@ ON_MOD_LOAD()
     SETSYM_TO(fx, game, "g_fx");
     SETSYM_TO(LineOfSight, game, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
     SETSYM_TO(FindPlayerVehicle, game, "_Z17FindPlayerVehicleib");
-    Log("TreeFall 1.1: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
+    Log("TreeFall 1.2: frame=%d kayu=%d fx=%d sinar=%d kendaraan=%d peluru=%d", !!UpdateFrame, !!AddWood, !!fx,
         !!LineOfSight, !!FindPlayerVehicle, !!aml->GetSym(game, bullet));
     if (!UpdateFrame || !LineOfSight || !FindPlayerVehicle) return;
-    SETSYM_TO(GetPad, game, "_ZN4CPad6GetPadEi");
-    SETSYM_TO(PadAttack, game, "_ZN4CPad9GetWeaponEP4CPedb");
     SETSYM_TO(FindPlayerPed, game, "_Z13FindPlayerPedi");
-    Log("pad=%d serang=%d pemain=%d", !!GetPad, !!PadAttack, !!FindPlayerPed);
+    Log("pemain=%d", !!FindPlayerPed);
     if (!FindPlayerPed) return;
     PhysInit();
     LoadConfig();
@@ -546,11 +581,11 @@ ON_MOD_LOAD()
     Log("angin=%d", !!aml->GetSym(game, wind));
     HOOKSYM(TreeWind, game, wind);
     SETSYM_TO(ForAllAtomics, game, "_Z20RpClumpForAllAtomicsP7RpClumpPFP8RpAtomicS2_PvES3_");
-    SETSYM_TO(PadMeleeDown, game, "_ZN4CPad19MeleeAttackJustDownEv");
-    SETSYM_TO(PadMeleeHeld, game, "_ZN4CPad14GetMeleeAttackEv");
-    SETSYM_TO(PadFireAny, game, "_ZN4CPad9GetWeaponEv");
+    HOOKSYM(PadWeapon, game, "_ZN4CPad9GetWeaponEP4CPedb");
+    HOOKSYM(PadDown, game, "_ZN4CPad19MeleeAttackJustDownEv");
+    HOOKSYM(PadHeld, game, "_ZN4CPad14GetMeleeAttackEv");
     const char* fire = "_ZN7CWeapon4FireEP7CEntityP7CVectorS3_S1_S3_S3_";
-    Log("melee: down=%d held=%d any=%d fire=%d", !!PadMeleeDown, !!PadMeleeHeld, !!PadFireAny, !!aml->GetSym(game, fire));
+    Log("melee: fire=%d", !!aml->GetSym(game, fire));
     HOOKSYM(WeaponFire, game, fire);
     HOOKSYM(BulletImpact, game, bullet);
     HOOKSYM(GameProcess, game, "_ZN5CGame7ProcessEv");
